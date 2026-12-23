@@ -1,6 +1,6 @@
 //! Check (FORMAT.md 10.5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
@@ -34,6 +34,52 @@ impl CheckReport {
             && self.missing_blobs == 0
             && self.damaged_blobs == 0
     }
+}
+
+/// Makes the next backup upload again what a check found missing or damaged
+/// (FORMAT.md 10.5). Without this, the index still names the lost data, and
+/// a new backup would count it as stored. Returns how many packs were taken
+/// out. The caller holds the exclusive lock.
+///
+/// Nothing is dropped on the word of one listing: the packs are listed
+/// again, a missing one is asked for by name, and a damaged one is
+/// downloaded and hashed.
+pub fn repair<D: Destination + 'static>(repo: &mut Repository<D>, report: &CheckReport) -> Result<usize> {
+    let mut lost = HashSet::new();
+    let mut damaged = Vec::new();
+    // Drive answers by name from its last listing: look again.
+    repo.dest.list(Dir::Packs, true)?;
+    for name in &report.missing_packs {
+        match repo.dest.get(Dir::Packs, name, Some((0, 1))) {
+            Err(Error::NotFound(_)) => {
+                lost.insert(name.clone());
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for name in &report.damaged_packs {
+        match repo.dest.get(Dir::Packs, name, None) {
+            Ok(data) if sha256_hex(&data) == *name => {}
+            Ok(_) => {
+                lost.insert(name.clone());
+                damaged.push(name);
+            }
+            Err(Error::NotFound(_)) => {
+                lost.insert(name.clone());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if lost.is_empty() {
+        return Ok(0);
+    }
+    repo.drop_packs(&lost);
+    repo.consolidate_index()?;
+    for name in damaged {
+        repo.dest.trash(Dir::Packs, name)?;
+    }
+    Ok(lost.len())
 }
 
 /// Quick check: every pack named in the index exists, and its checksum
