@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod destination;
 pub mod error;
 pub mod lock;
+pub mod losses;
 pub mod pack;
 pub mod prune;
 pub mod repo;

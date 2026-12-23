@@ -107,14 +107,23 @@ pub fn prune<D: Destination + 'static>(repo: &mut Repository<D>, repack_below: f
     result
 }
 
+/// The computer and home folder a snapshot is of: two people on one
+/// computer, or two computers, each have their own line of backups.
+fn origin_of(s: &Snapshot) -> (&str, &str) {
+    let home = s.home.as_ref().map(|h| h.path.as_str()).or(s.origin.as_ref().map(|o| o.path.as_str()));
+    (&s.device, home.unwrap_or_default())
+}
+
 /// Retention: moves to the trash the snapshots older than `keep_since_ms`,
-/// always keeping the most recent one. Returns how many were removed.
+/// always keeping the most recent one of each computer and home folder
+/// (FORMAT.md 10.3). Returns how many were removed.
 pub fn forget_older<D: Destination + 'static>(repo: &Repository<D>, keep_since_ms: i64) -> Result<usize> {
     let snapshots = repo.list_snapshots()?;
-    let Some(newest) = snapshots.last().map(|s| s.id.clone()) else { return Ok(0) };
+    // Sorted by time, so the last one seen of each is its newest.
+    let newest: HashMap<_, _> = snapshots.iter().map(|s| (origin_of(s), s.id.as_str())).collect();
     let mut removed = 0;
     for s in &snapshots {
-        if s.id != newest && parse_iso(&s.time).is_some_and(|t| t < keep_since_ms) {
+        if newest[&origin_of(s)] != s.id && parse_iso(&s.time).is_some_and(|t| t < keep_since_ms) {
             repo.trash_snapshot(&s.id)?;
             removed += 1;
         }

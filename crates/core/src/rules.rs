@@ -31,7 +31,39 @@ pub const PRESETS: &[Preset] = &[
     Preset::new("python-venv", &["**/.venv", "**/venv"]),
     Preset::new(
         "browser-caches",
-        &[".mozilla/firefox/*/cache2", ".config/google-chrome/*/Cache", ".config/chromium/*/Cache"],
+        &[
+            ".mozilla/firefox/*/cache2",
+            ".config/google-chrome/*/Cache",
+            ".config/google-chrome/*/Code Cache",
+            ".config/google-chrome/*/Service Worker/CacheStorage",
+            ".config/google-chrome/*/Service Worker/ScriptCache",
+            ".config/chromium/*/Cache",
+            ".config/chromium/*/Code Cache",
+            ".config/chromium/*/Service Worker/CacheStorage",
+            ".config/chromium/*/Service Worker/ScriptCache",
+        ],
+    ),
+    // Apps built on a browser (Electron) keep its caches under their own
+    // folder in ~/.config, not in ~/.cache.
+    Preset::new(
+        "app-caches",
+        &[
+            ".config/*/Cache",
+            ".config/*/Code Cache",
+            ".config/*/GPUCache",
+            ".config/*/GPUPersistentCache",
+            ".config/*/Dawn*Cache",
+            ".config/*/CachedData",
+            ".config/*/CachedExtensionVSIXs",
+            ".config/*/Service Worker/CacheStorage",
+            ".config/*/Service Worker/ScriptCache",
+            ".config/*/*/Cache",
+            ".config/*/*/Code Cache",
+            ".config/*/*/GPUCache",
+            ".config/*/Partitions/*/Cache",
+            ".config/*/Partitions/*/Code Cache",
+            ".config/*/Partitions/*/GPUCache",
+        ],
     ),
     Preset::new("flatpak-caches", &[".var/app/*/cache"]),
     Preset::new("containers", &[".local/share/containers"]),
@@ -301,6 +333,21 @@ mod tests {
         assert_eq!(maven.check_beside(b"work/svc/target", |f| f == b"pom.xml"), Verdict::LeaveOut);
         assert_eq!(maven.check_beside(b"code/app/target", |f| f == b"Cargo.toml"), Verdict::Keep);
         assert!(m.crosses(b"Data"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn app_caches_leave_the_apps_data() {
+        let m = Matcher::new(&Exclusions { presets: vec!["app-caches".into()], ..Exclusions::default() });
+        for cache in
+            ["Claude/Cache", "Claude/Code Cache", "Codex/Default/Cache", "Cursor/CachedData", "a/DawnWebGPUCache"]
+        {
+            assert_eq!(m.check(format!(".config/{cache}").as_bytes()), Verdict::LeaveOut, "{cache}");
+        }
+        for data in ["Claude", "Claude/IndexedDB", "Code/User/settings.json", "app/cache", "Cache"] {
+            assert_eq!(m.check(format!(".config/{data}").as_bytes()), Verdict::Keep, "{data}");
+        }
+        assert_eq!(m.check(b"work/app/Cache"), Verdict::Keep, "only in ~/.config");
     }
 
     #[cfg(windows)]

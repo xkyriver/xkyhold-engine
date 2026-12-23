@@ -157,6 +157,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
             IssueKind::Locked => self.progress.locked += 1,
             IssueKind::CloudOnly => self.progress.cloud_only += 1,
             IssueKind::BadName => self.progress.bad_names += 1,
+            IssueKind::Unreadable => return self.progress.skip(rel),
         }
         self.progress.issues.push(Issue { path: lossy(rel), kind });
     }
@@ -225,7 +226,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
                 Ok(m) => m.file_attributes(),
                 Err(e) if required => return Err(Self::read_error(&child_rel, e)),
                 Err(_) => {
-                    self.progress.skipped += 1;
+                    self.progress.skip(&child_rel);
                     continue;
                 }
             };
@@ -237,7 +238,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
                 Ok(info) => info,
                 Err(e) if required => return Err(Self::read_error(&child_rel, e)),
                 Err(_) => {
-                    self.progress.skipped += 1;
+                    self.progress.skip(&child_rel);
                     continue;
                 }
             };
@@ -246,7 +247,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
             let tag = info.reparse_tag;
             let entry = if tag == TAG_SYMLINK || tag == TAG_MOUNT_POINT {
                 let Some(target) = link_target(&path) else {
-                    self.progress.skipped += 1;
+                    self.progress.skip(&child_rel);
                     continue;
                 };
                 let link = match (tag, is_dir) {
@@ -302,7 +303,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
         let subtree = match self.walk_dir(path, rel, old_subtree, sel) {
             Ok(id) => id,
             Err(Error::Read { .. }) if sel.is_none() => {
-                self.progress.skipped += 1;
+                self.progress.skip(rel);
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -349,7 +350,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
                 Err(e) => return self.not_stored(rel, &e),
             };
             if start.file_id != info.file_id || start.volume != info.volume {
-                self.progress.skipped += 1;
+                self.progress.skip(rel);
                 return Ok(None); // swapped since it was listed
             }
             let content = match self.read_content(&mut file, rel) {
@@ -380,7 +381,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
         match failure(e) {
             Failure::Locked => self.note(rel, IssueKind::Locked),
             Failure::CloudOnly => self.note(rel, IssueKind::CloudOnly),
-            Failure::Unreadable => self.progress.skipped += 1,
+            Failure::Unreadable => self.progress.skip(rel),
         }
         Ok(None)
     }
@@ -462,6 +463,8 @@ pub fn backup<D: Destination + 'static>(
         let sel = selection.as_ref().filter(|s| !s.whole);
         let tree = walker.walk_dir(&root, b"", parent_tree.as_deref(), sel)?;
         walker.repo.flush()?;
+        // Final counts, and which items were not read.
+        walker.report();
         let p = &walker.progress;
         let stats = Stats {
             files: p.files,

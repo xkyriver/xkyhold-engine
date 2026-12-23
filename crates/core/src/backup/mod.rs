@@ -34,7 +34,12 @@ pub enum IssueKind {
     CloudOnly,
     /// A name that is not valid UTF-16.
     BadName,
+    /// It could not be read: no permission, or it changed at that moment.
+    Unreadable,
 }
+
+/// How many unreadable items are named; `skipped` goes on counting.
+pub const UNREADABLE_KEPT: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
@@ -58,12 +63,23 @@ pub struct Progress {
     pub cloud_only: u64,
     /// Names that are not valid UTF-16 (Windows).
     pub bad_names: u64,
-    /// The items behind `locked`, `cloud_only` and `bad_names`.
+    /// The items behind `locked`, `cloud_only` and `bad_names`, and the
+    /// first [`UNREADABLE_KEPT`] behind `skipped`.
     pub issues: Vec<Issue>,
     /// Files whose content was read (new or changed).
     pub files_read: u64,
     /// Path being read, relative to the home folder.
     pub current: String,
+}
+
+impl Progress {
+    /// Counts an item that could not be read, and remembers which.
+    pub(crate) fn skip(&mut self, rel: &[u8]) {
+        self.skipped += 1;
+        if self.skipped <= UNREADABLE_KEPT as u64 {
+            self.issues.push(Issue { path: lossy(rel), kind: IssueKind::Unreadable });
+        }
+    }
 }
 
 pub struct BackupOptions<'a> {

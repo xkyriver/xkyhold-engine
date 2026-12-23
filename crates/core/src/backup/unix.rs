@@ -234,7 +234,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
                 Ok(st) => st,
                 Err(e) if required => return Err(self.read_error(&child_rel, e)),
                 Err(_) => {
-                    self.progress.skipped += 1;
+                    self.progress.skip(&child_rel);
                     continue;
                 }
             };
@@ -253,13 +253,13 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
                         });
                     }
                     None => {
-                        self.progress.skipped += 1;
+                        self.progress.skip(&child_rel);
                         continue;
                     }
                 },
                 FileType::Symlink => {
                     let Ok(target) = readlinkat(dir, cstring(&name).as_c_str(), Vec::new()) else {
-                        self.progress.skipped += 1;
+                        self.progress.skip(&child_rel);
                         continue;
                     };
                     self.progress.symlinks += 1;
@@ -309,7 +309,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
             Ok(fd) => fd,
             Err(e) if sel.is_some() => return Err(self.read_error(rel, e)),
             Err(_) => {
-                self.progress.skipped += 1;
+                self.progress.skip(rel);
                 return Ok(None);
             }
         };
@@ -325,7 +325,7 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
             Err(Error::Read { .. }) if sel.is_none() => {
                 // An unreadable folder inside the home folder is skipped and
                 // counted; anything else (destination, cancel) stops the backup.
-                self.progress.skipped += 1;
+                self.progress.skip(rel);
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -491,6 +491,8 @@ pub fn backup<D: Destination + 'static>(
             meta
         };
         walker.repo.flush()?;
+        // Final counts, and which items were not read.
+        walker.report();
         let p = &walker.progress;
         let stats = Stats {
             files: p.files,
