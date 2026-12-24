@@ -75,6 +75,7 @@ pub fn repair<D: Destination + 'static>(repo: &mut Repository<D>, report: &Check
         return Ok(0);
     }
     repo.drop_packs(&lost);
+    repo.load_index_without(&lost)?;
     repo.consolidate_index()?;
     for name in damaged {
         repo.dest.trash(Dir::Packs, name)?;

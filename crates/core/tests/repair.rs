@@ -84,3 +84,37 @@ fn a_listing_is_not_proof() {
     assert_eq!(repair(&mut repo, &wrong).unwrap(), 0);
     assert!(quick(&dest).ok());
 }
+
+/// Two computers can store the same data at the same time, each in a pack of
+/// its own. Losing one of them must not make the other be forgotten.
+#[test]
+fn the_other_copy_of_lost_data_is_kept() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for home in [&one, &two] {
+        std::fs::write(home.path().join("same"), vec![7u8; 5000]).unwrap();
+        std::fs::write(home.path().join("own"), home.path().to_string_lossy().as_bytes()).unwrap();
+    }
+    let dest = Arc::new(MemoryDestination::default());
+    let (first, _) = Repository::create(dest.clone(), "pw", FAST, "t".into(), Options::default()).unwrap();
+    // Both opened before either backed up, so both send the file.
+    let mut sessions = [first, open(&dest)];
+    for (repo, home) in sessions.iter_mut().zip([&one, &two]) {
+        let mut o = BackupOptions::new("pc".into(), "2026-01-01T00:00:00.000Z".into());
+        o.mount_points = Some(HashSet::new());
+        backup(repo, home.path(), o, &mut |_| {}).unwrap();
+    }
+    let id = sessions[0].keys.blob_id(&[7u8; 5000]);
+    let holders: Vec<String> = sessions.iter().map(|r| r.locate(&id).unwrap().0.to_owned()).collect();
+    assert_ne!(holders[0], holders[1], "stored twice");
+    drop(sessions);
+
+    // Lose the one the index happens to point at.
+    let mut repo = open(&dest);
+    let used = repo.locate(&id).unwrap().0.to_owned();
+    let other = holders.into_iter().find(|h| *h != used).unwrap();
+    dest.trash(Dir::Packs, &used).unwrap();
+    let report = check(&repo, false, None, &mut |_| {}).unwrap();
+    assert_eq!(repair(&mut repo, &report).unwrap(), 1);
+    assert_eq!(repo.locate(&id).map(|(pack, _)| pack), Some(other.as_str()));
+    assert_eq!(open(&dest).locate(&id).map(|(pack, _)| pack), Some(other.as_str()));
+}

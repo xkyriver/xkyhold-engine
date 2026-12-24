@@ -338,12 +338,19 @@ impl<D: Destination + 'static> Repository<D> {
     }
 
     pub fn load_index(&mut self) -> Result<()> {
+        self.load_index_without(&HashSet::new())
+    }
+
+    /// Reads the index as if these packs did not exist. A blob may be stored
+    /// twice (two computers backing up at once), and only one place is kept
+    /// in memory: reading again finds the other.
+    pub fn load_index_without(&mut self, gone: &HashSet<String>) -> Result<()> {
         let names: Vec<String> = self.dest.list(Dir::Index, true)?.into_iter().map(|o| o.name).collect();
         let mut index = HashMap::new();
         for name in &names {
             let sealed = self.index_file(name)?;
             let file: IndexFile = json(&inflate(&self.keys.open(&sealed, INDEX_AAD)?)?, "index")?;
-            for pack in file.packs {
+            for pack in file.packs.into_iter().filter(|p| !gone.contains(&p.id)) {
                 for entry in pack.blobs {
                     index.insert(entry.id.clone(), Located { pack: pack.id.clone(), entry });
                 }
