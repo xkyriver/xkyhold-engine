@@ -204,9 +204,12 @@ fn a_missing_or_trashed_backup_is_not_recreated() {
     assert!(DriveFolder::open_existing(drive(&fake), "XkyHold-wd test").is_ok());
     let count = |fake: &Arc<FakeDrive>| fake.0.lock().unwrap().files.len();
     let before = count(&fake);
+    assert_eq!(dest.list(Dir::Root, true).unwrap().len(), 1);
     for f in fake.0.lock().unwrap().files.iter_mut().filter(|f| f.name == "XkyHold-wd test") {
         f.trashed = true;
     }
+    // Its files are still listed; the session that has it open is told.
+    assert_eq!(dest.list(Dir::Root, true).unwrap_err().kind(), "not-found");
     assert_eq!(DriveFolder::open_existing(drive(&fake), "XkyHold-wd test").err().unwrap().kind(), "not-found");
     assert_eq!(count(&fake), before);
     assert!(DriveFolder::list_repositories(&drive(&fake)).unwrap().is_empty());

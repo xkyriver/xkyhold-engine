@@ -237,6 +237,11 @@ impl Destination for DriveFolder {
     }
 
     fn list(&self, dir: Dir, fresh: bool) -> Result<Vec<StoredObject>> {
+        // The files of a folder in the trash are still listed for a while,
+        // and new ones go into it without a word: ask about the folder.
+        if dir == Dir::Root && fresh && !self.drive.exists(&self.repo_folder)? {
+            return Err(Error::NotFound("the backup's folder in Google Drive".into()));
+        }
         Ok(self
             .listing(dir, fresh)?
             .into_values()
