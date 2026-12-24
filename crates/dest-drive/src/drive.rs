@@ -180,6 +180,16 @@ impl Drive {
         }
     }
 
+    /// Is this file there and out of the trash? Unlike a listing, this
+    /// answer does not lag.
+    pub fn exists(&self, id: &str) -> Result<bool> {
+        match self.call(&|| Request::new("GET", format!("{API}/files/{id}?fields=trashed"))) {
+            Ok(res) => Ok(res.json()["trashed"].as_bool() != Some(true)),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Moves a file to the Drive trash. Never deletes permanently.
     pub fn trash(&self, id: &str) -> Result<()> {
         let body = json!({ "trashed": true });

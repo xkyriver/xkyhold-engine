@@ -40,7 +40,9 @@ struct State {
     listings: HashMap<Dir, HashMap<String, DriveFile>>,
     /// What this session wrote and trashed. Drive's listings lag behind
     /// writes for a moment; without this a lock just written could not be
-    /// released, and one just released would still look taken.
+    /// released, and one just released would still look taken. A written
+    /// file that a listing misses is asked about by id: it may be lag, or
+    /// someone may have removed it in Drive.
     written: HashMap<Dir, HashMap<String, DriveFile>>,
     trashed: HashMap<Dir, HashSet<String>>,
     /// Sub-folders that already exist, from one listing.
@@ -152,7 +154,26 @@ impl DriveFolder {
                 files.extend(self.drive.list_children(folder)?);
             }
         }
+        let listed: HashSet<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        let missed: Vec<(String, String)> = {
+            let state = self.state.lock().unwrap();
+            let written = state.written.get(&dir).into_iter().flatten();
+            written.filter(|(n, _)| !listed.contains(n.as_str())).map(|(n, f)| (n.clone(), f.id.clone())).collect()
+        };
+        let mut removed = Vec::new();
+        for (name, id) in missed {
+            if !self.drive.exists(&id)? {
+                removed.push((name, id));
+            }
+        }
         let mut state = self.state.lock().unwrap();
+        if let Some(written) = state.written.get_mut(&dir) {
+            for (name, id) in &removed {
+                if written.get(name).is_some_and(|f| f.id == *id) {
+                    written.remove(name);
+                }
+            }
+        }
         let gone = state.trashed.get(&dir).cloned().unwrap_or_default();
         let mut map = HashMap::new();
         // Drive allows duplicate names; any one will do (FORMAT.md 3).

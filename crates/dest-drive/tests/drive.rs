@@ -264,3 +264,31 @@ fn files_in_duplicate_folders_are_all_found() {
     names.sort();
     assert_eq!(names, ["a", "b"]);
 }
+
+/// Listings lag behind writes, but a file someone removed in Drive is gone,
+/// even for the session that wrote it.
+#[test]
+fn a_file_it_wrote_can_lag_or_be_gone() {
+    let fake = Arc::new(FakeDrive::default());
+    let dest = folder(&fake, "repo");
+    for name in ["late", "trashed", "deleted"] {
+        dest.put(Dir::Packs, name, name.as_bytes()).unwrap();
+    }
+    {
+        let mut s = fake.0.lock().unwrap();
+        let id = |name: &str| s.files.iter().find(|f| f.name == name).unwrap().id.clone();
+        let (late, trashed, deleted) = (id("late"), id("trashed"), id("deleted"));
+        s.unlisted.insert(late);
+        s.files.iter_mut().find(|f| f.id == trashed).unwrap().trashed = true;
+        s.files.retain(|f| f.id != deleted);
+    }
+    let names = || {
+        let mut names: Vec<String> = dest.list(Dir::Packs, true).unwrap().into_iter().map(|o| o.name).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(), ["late"]);
+    // So it can be sent again.
+    dest.put(Dir::Packs, "trashed", b"trashed").unwrap();
+    assert_eq!(names(), ["late", "trashed"]);
+}

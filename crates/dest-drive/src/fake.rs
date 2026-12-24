@@ -3,7 +3,7 @@
 //! requests, drop a resumable upload half way, expire access tokens and
 //! lag its listings, like the real one does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
@@ -35,6 +35,8 @@ pub struct FakeState {
     pub valid_token: String,
     pub token_count: u64,
     pub requests: u64,
+    /// Ids that listings do not show yet.
+    pub unlisted: HashSet<String>,
     pub refresh_ok: bool,
 }
 
@@ -200,6 +202,7 @@ impl Http for FakeDrive {
                 let files: Vec<Value> = s
                     .children(&parent)
                     .into_iter()
+                    .filter(|f| !s.unlisted.contains(&f.id))
                     .filter(|f| name.as_ref().is_none_or(|n| *n == f.name))
                     .filter(|f| !folders_only || f.mime == FOLDER_MIME)
                     .map(file_json)
@@ -232,6 +235,12 @@ impl Http for FakeDrive {
             }
             ("GET", p) if p.starts_with(&format!("{API}/files/")) => {
                 let id = &p[format!("{API}/files/").len()..];
+                if q.get("fields").is_some_and(|f| f == "trashed") {
+                    return Ok(match s.files.iter().find(|f| f.id == id) {
+                        Some(f) => reply(200, json!({ "trashed": f.trashed })),
+                        None => reply(404, json!({ "error": { "message": "File not found" } })),
+                    });
+                }
                 let Some(f) = s.files.iter().find(|f| f.id == id && !f.trashed) else {
                     return Ok(reply(404, json!({ "error": { "message": "File not found" } })));
                 };
