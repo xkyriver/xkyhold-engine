@@ -9,6 +9,7 @@ use xkyhold_core::backup::{BackupOptions, backup};
 use xkyhold_core::check::{CheckReport, check, repair};
 use xkyhold_core::crypto::{Argon2Params, Credential};
 use xkyhold_core::destination::{Destination, Dir, MemoryDestination};
+use xkyhold_core::prune::prune;
 use xkyhold_core::repo::{Options, Repository};
 use xkyhold_core::restore::{RestoreOptions, restore};
 
@@ -117,4 +118,97 @@ fn the_other_copy_of_lost_data_is_kept() {
     assert_eq!(repair(&mut repo, &report).unwrap(), 1);
     assert_eq!(repo.locate(&id).map(|(pack, _)| pack), Some(other.as_str()));
     assert_eq!(open(&dest).locate(&id).map(|(pack, _)| pack), Some(other.as_str()));
+}
+
+/// The bytes of one stored object, damaged in place.
+fn damage(dest: &Arc<MemoryDestination>, dir: Dir, name: &str) {
+    let mut data = dest.get(dir, name, None).unwrap();
+    data[20] ^= 1;
+    dest.put(dir, name, &data).unwrap();
+}
+
+#[test]
+fn damaged_records_do_not_lock_the_backup() {
+    let home = tempfile::tempdir().unwrap();
+    let dest = two_backups(home.path());
+    let key = open(&dest).keys.master_key().to_vec();
+    let whole = open(&dest).blob_count();
+    let indexes = dest.list(Dir::Index, true).unwrap();
+    assert_eq!(indexes.len(), 2);
+    let oldest = open(&dest).list_snapshots().unwrap()[0].id.clone();
+    damage(&dest, Dir::Index, &indexes[0].name);
+    damage(&dest, Dir::Snapshots, &oldest);
+
+    // It opens, with the password or the stored key, and says what is wrong.
+    let stored = Credential::MasterKey(key.into());
+    Repository::open(dest.clone(), &stored, Options::default()).unwrap();
+    let report = quick(&dest);
+    assert_eq!((report.damaged_index.len(), report.damaged_snapshots.clone()), (1, vec![oldest]), "{report:?}");
+    let mut repo = open(&dest);
+    assert_eq!(repo.list_snapshots().unwrap().len(), 1);
+    // Nothing is removed on half the records.
+    assert!(prune(&mut repo, 0.5).is_err());
+
+    assert_eq!(repair(&mut repo, &report).unwrap(), 2);
+    assert_eq!(open(&dest).blob_count(), whole, "the index is rebuilt from the packs");
+    assert!(quick(&dest).ok());
+    prune(&mut open(&dest), 0.5).unwrap();
+    assert!(check(&open(&dest), true, None, &mut |_| {}).unwrap().ok());
+
+    // The same with the index files gone.
+    for index in dest.list(Dir::Index, true).unwrap() {
+        dest.trash(Dir::Index, &index.name).unwrap();
+    }
+    let report = quick(&dest);
+    assert!(!report.ok());
+    repair(&mut open(&dest), &report).unwrap();
+    assert!(check(&open(&dest), true, None, &mut |_| {}).unwrap().ok());
+
+    // A wrong key still opens nothing.
+    let wrong = Credential::MasterKey(vec![1u8; 32].into());
+    assert!(matches!(Repository::open(dest.clone(), &wrong, Options::default()), Err(xkyhold_core::Error::WrongKey)));
+}
+
+#[test]
+fn a_pack_cut_short_is_seen_by_the_quick_check() {
+    let home = tempfile::tempdir().unwrap();
+    let dest = two_backups(home.path());
+    for pack in dest.list(Dir::Packs, true).unwrap() {
+        let data = dest.get(Dir::Packs, &pack.name, None).unwrap();
+        for cut in [&data[..0], &data[..data.len() / 2]] {
+            dest.put(Dir::Packs, &pack.name, cut).unwrap();
+            assert_eq!(quick(&dest).damaged_packs, std::slice::from_ref(&pack.name));
+        }
+        dest.put(Dir::Packs, &pack.name, &data).unwrap();
+    }
+    assert!(quick(&dest).ok());
+}
+
+#[test]
+fn a_damaged_pack_loses_only_what_was_hit() {
+    let home = tempfile::tempdir().unwrap();
+    for i in 0..60 {
+        std::fs::write(home.path().join(format!("f{i:02}")), format!("file number {i}")).unwrap();
+    }
+    let dest = two_backups(home.path());
+    let good = open(&dest);
+    let files = good.packs().into_iter().max_by_key(|(_, blobs)| blobs.len()).unwrap();
+    let hit = files.1.iter().max_by_key(|b| b.offset).unwrap();
+    let mut data = dest.get(Dir::Packs, &files.0, None).unwrap();
+    data[hit.offset as usize + 5] ^= 1;
+    dest.put(Dir::Packs, &files.0, &data).unwrap();
+
+    let restored = || {
+        let repo = open(&dest);
+        let snapshot = repo.list_snapshots().unwrap().pop().unwrap();
+        let entries = repo.load_tree(&snapshot.roots[0].tree).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        restore(&repo, &entries, out.path(), &RestoreOptions::default(), &mut |_| {}).unwrap().failed
+    };
+    assert_eq!(restored(), 1, "the other files are still good");
+    let report = check(&open(&dest), true, None, &mut |_| {}).unwrap();
+    assert_eq!((report.damaged_packs.len(), report.damaged_blobs), (1, 1));
+    assert_eq!(repair(&mut open(&dest), &report).unwrap(), 1);
+    assert_eq!(restored(), 1, "and stay in the backup once repaired");
+    assert!(quick(&dest).damaged_packs.is_empty());
 }

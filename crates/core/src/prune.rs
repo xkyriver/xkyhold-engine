@@ -51,9 +51,15 @@ pub fn prune<D: Destination + 'static>(repo: &mut Repository<D>, repack_below: f
     if !repo.writable() {
         return Err(Error::ReadOnly);
     }
+    repo.confirm()?;
     // Another device may have backed up since this one last looked.
     repo.load_index()?;
-    let live = reachable(repo, &repo.list_snapshots()?)?;
+    let (snapshots, damaged) = repo.read_snapshots()?;
+    // What they need is unknown: repair comes first.
+    if !damaged.is_empty() || !repo.damaged_index().is_empty() {
+        return Err(Error::Authentication("part of the backup's records is damaged; nothing was removed"));
+    }
+    let live = reachable(repo, &snapshots)?;
     let stored: HashMap<String, u64> =
         repo.dest.list(Dir::Packs, true)?.into_iter().map(|o| (o.name, o.size)).collect();
     let known = repo.packs();

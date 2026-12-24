@@ -50,16 +50,16 @@ const FILE_THREADS: usize = 6;
 /// How many chunks of one file are fetched at the same time.
 const CHUNK_WINDOW: usize = 4;
 
-/// Applies permissions, group, extended attributes and times. Returns how
-/// many extended attributes the target refused.
+/// Applies group, extended attributes, permissions and times. Returns how
+/// many attributes and permissions the target refused: some disks (exFAT)
+/// have none.
 fn apply_meta(fd: &OwnedFd, meta: &Meta, default_mode: u32, groups: &[u32]) -> Result<u64> {
-    let mode = meta.mode.unwrap_or(default_mode) & 0o1777;
-    fchmod(fd, Mode::from_raw_mode(mode)).map_err(errno)?;
     if let Some(gid) = group_to_apply(meta, groups) {
         // Owner stays; only the group changes.
         let _ = rustix::fs::fchown(fd, None, Some(Gid::from_raw(gid)));
     }
     let mut failures = 0;
+    // Before the permissions: a read-only item takes no attributes.
     for attr in meta.xattrs.iter().flatten() {
         let ok = from_base64(&attr.value)
             .ok()
@@ -67,6 +67,10 @@ fn apply_meta(fd: &OwnedFd, meta: &Meta, default_mode: u32, groups: &[u32]) -> R
         if !ok {
             failures += 1;
         }
+    }
+    let mode = meta.mode.unwrap_or(default_mode) & 0o1777;
+    if fchmod(fd, Mode::from_raw_mode(mode)).is_err() {
+        failures += 1;
     }
     if let Some(times) = timestamps(meta) {
         futimens(fd, &times).map_err(errno)?;
@@ -193,8 +197,10 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
     fn restore_files(&mut self, dir: &OwnedFd, files: &[(&Entry, &[String], String)]) -> Result<()> {
         let mut jobs = Vec::new();
         for (entry, content, path) in files {
-            if let Some((name, _)) = self.place(dir, &entry.name, false)? {
-                jobs.push((name, *entry, *content, path.as_str()));
+            match self.place(dir, &entry.name, false) {
+                Ok(Some((name, _))) => jobs.push((name, *entry, *content, path.as_str())),
+                Ok(None) => {}
+                Err(err) => self.report.fail(path, err)?,
             }
         }
         enum Event {
@@ -239,10 +245,12 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                         self.report.xattr_failures += xattr_failures;
                         self.report.current = path;
                     }
-                    Event::Done(_, Err(err)) => {
-                        stop.store(true, Ordering::SeqCst);
-                        if failure.is_none() || matches!(failure, Some(Error::Aborted)) {
-                            failure = Some(err);
+                    Event::Done(path, Err(err)) => {
+                        if let Err(err) = self.report.fail(&path, err) {
+                            stop.store(true, Ordering::SeqCst);
+                            if failure.is_none() || matches!(failure, Some(Error::Aborted)) {
+                                failure = Some(err);
+                            }
                         }
                     }
                 }
@@ -278,6 +286,8 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
     }
 
     fn restore_dir(&mut self, dir: &OwnedFd, entry: &Entry, subtree: &str, path: &str) -> Result<()> {
+        // First, so a folder that cannot be read removes nothing.
+        let children = self.repo.load_tree(subtree)?;
         let Some((name, exists)) = self.place(dir, &entry.name, true)? else { return Ok(()) };
         if !exists {
             if self.options.conflict == Conflict::Replace && name == entry.name {
@@ -288,7 +298,6 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = openat(dir, cname(&name).as_c_str(), flags, Mode::empty()).map_err(errno)?;
-        let children = self.repo.load_tree(subtree)?;
         self.restore_entries(&fd, &children, path)?;
         // Last, so writing the contents does not change the folder's time.
         if !exists {
@@ -316,16 +325,22 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                 continue;
             }
             let child = child(entry);
-            match &entry.kind {
-                EntryKind::File { .. } => {}
+            let restored = match &entry.kind {
+                EntryKind::File { .. } => Ok(()),
                 EntryKind::Dir { subtree, mount } => {
                     if *mount {
                         self.report.mounts += 1;
                     }
-                    self.restore_dir(dir, entry, subtree, &child)?
+                    self.restore_dir(dir, entry, subtree, &child)
                 }
-                EntryKind::Symlink { target, .. } => self.restore_symlink(dir, entry, target)?,
-                EntryKind::Unknown(_) => self.report.unknown += 1,
+                EntryKind::Symlink { target, .. } => self.restore_symlink(dir, entry, target),
+                EntryKind::Unknown(_) => {
+                    self.report.unknown += 1;
+                    Ok(())
+                }
+            };
+            if let Err(err) = restored {
+                self.report.fail(&child, err)?;
             }
             if !matches!(entry.kind, EntryKind::File { .. }) {
                 (self.on_progress)(&self.report);

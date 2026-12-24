@@ -83,7 +83,11 @@ impl Error {
             Error::Network(_) => "network",
             Error::Usage(_) => "usage",
             Error::Bug(_) => "other",
-            Error::Io(_) => "io",
+            Error::Io(e) => match e.kind() {
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "disk-full",
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => "no-permission",
+                _ => "io",
+            },
         }
     }
 }

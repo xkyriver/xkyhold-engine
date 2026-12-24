@@ -6,6 +6,7 @@ use std::sync::mpsc;
 
 use crate::bytes::sha256_hex;
 use crate::destination::{Destination, Dir};
+use crate::pack::BlobType;
 use crate::prune::reachable;
 use crate::repo::Repository;
 use crate::{Error, Result};
@@ -20,6 +21,9 @@ pub struct CheckReport {
     pub missing_packs: Vec<String>,
     /// Packs whose content does not match their name.
     pub damaged_packs: Vec<String>,
+    /// Index files and snapshots that cannot be read.
+    pub damaged_index: Vec<String>,
+    pub damaged_snapshots: Vec<String>,
     /// Blobs a snapshot needs that the index does not know.
     pub missing_blobs: usize,
     /// Blobs that failed to decrypt or verify (full check only).
@@ -31,6 +35,8 @@ impl CheckReport {
     pub fn ok(&self) -> bool {
         self.missing_packs.is_empty()
             && self.damaged_packs.is_empty()
+            && self.damaged_index.is_empty()
+            && self.damaged_snapshots.is_empty()
             && self.missing_blobs == 0
             && self.damaged_blobs == 0
     }
@@ -38,13 +44,33 @@ impl CheckReport {
 
 /// Makes the next backup upload again what a check found missing or damaged
 /// (FORMAT.md 10.5). Without this, the index still names the lost data, and
-/// a new backup would count it as stored. Returns how many packs were taken
-/// out. The caller holds the exclusive lock.
+/// a new backup would count it as stored. A damaged index file is rebuilt
+/// from the packs, and a snapshot that cannot be read goes to the trash.
+/// Returns how many things were put right. The caller holds the exclusive
+/// lock.
 ///
 /// Nothing is dropped on the word of one listing: the packs are listed
 /// again, a missing one is asked for by name, and a damaged one is
-/// downloaded and hashed.
+/// downloaded and hashed. What is still good in a damaged one is kept.
 pub fn repair<D: Destination + 'static>(repo: &mut Repository<D>, report: &CheckReport) -> Result<usize> {
+    // Everything is missing from a disk that is not there.
+    repo.confirm()?;
+    let mut done = 0;
+    // Something is not in the index, and there are packs it does not mention:
+    // an index file was lost whole.
+    let known: HashSet<String> = repo.packs().into_keys().collect();
+    let lost_index =
+        report.missing_blobs > 0 && repo.dest.list(Dir::Packs, true)?.iter().any(|p| !known.contains(&p.name));
+    if !repo.damaged_index().is_empty() || lost_index {
+        done += repo.damaged_index().len().max(1);
+        repo.rebuild_index()?;
+    }
+    for id in &report.damaged_snapshots {
+        if matches!(repo.load_snapshot(id), Err(Error::Authentication(_))) {
+            repo.trash_snapshot(id)?;
+            done += 1;
+        }
+    }
     let mut lost = HashSet::new();
     let mut damaged = Vec::new();
     // Drive answers by name from its last listing: look again.
@@ -72,7 +98,11 @@ pub fn repair<D: Destination + 'static>(repo: &mut Repository<D>, report: &Check
         }
     }
     if lost.is_empty() {
-        return Ok(0);
+        return Ok(done);
+    }
+    if let Err(e) = rescue(repo, &damaged) {
+        repo.abandon();
+        return Err(e);
     }
     repo.drop_packs(&lost);
     repo.load_index_without(&lost)?;
@@ -80,12 +110,26 @@ pub fn repair<D: Destination + 'static>(repo: &mut Repository<D>, report: &Check
     for name in damaged {
         repo.dest.trash(Dir::Packs, name)?;
     }
-    Ok(lost.len())
+    Ok(done + lost.len())
+}
+
+/// Writes what can still be read of damaged packs into new ones: older
+/// backups may need it, and the computer may no longer have it.
+fn rescue<D: Destination + 'static>(repo: &mut Repository<D>, damaged: &[&String]) -> Result<()> {
+    let packs = repo.packs();
+    for blob in damaged.iter().filter_map(|name| packs.get(*name)).flatten() {
+        match repo.load_blob(blob.kind, &blob.id) {
+            Ok(data) => repo.rewrite_blob(blob.kind, &blob.id, &data)?,
+            Err(Error::Authentication(_) | Error::Format(_) | Error::MissingBlob(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    repo.flush()
 }
 
 /// Quick check: every pack named in the index exists, and its checksum
 /// (from the destination, or computed when it has none and `full` is set)
-/// matches its name; every blob a snapshot needs is in the index. With
+/// matches its name, and it is not cut short; every blob a snapshot needs is in the index. With
 /// `full`, every needed blob is also downloaded and verified.
 pub fn check<D: Destination + 'static>(
     repo: &Repository<D>,
@@ -93,16 +137,21 @@ pub fn check<D: Destination + 'static>(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(usize),
 ) -> Result<CheckReport> {
+    repo.confirm()?;
     let mut report = CheckReport::default();
-    let stored: HashMap<String, Option<String>> =
-        repo.dest.list(Dir::Packs, true)?.into_iter().map(|o| (o.name, o.sha256)).collect();
+    let stored: HashMap<String, (u64, Option<String>)> =
+        repo.dest.list(Dir::Packs, true)?.into_iter().map(|o| (o.name, (o.size, o.sha256))).collect();
     let packs = repo.packs();
     report.packs = packs.len();
-    for name in packs.keys() {
+    for (name, blobs) in &packs {
+        // Cut short, as a disk unplugged too soon leaves files: seen without
+        // reading anything, also where the destination has no checksums.
+        let end = blobs.iter().map(|b| b.offset + b.length).max().unwrap_or(0);
         match stored.get(name) {
             None => report.missing_packs.push(name.clone()),
-            Some(Some(sum)) if sum != name => report.damaged_packs.push(name.clone()),
-            Some(None) if full => {
+            Some((size, _)) if *size <= end => report.damaged_packs.push(name.clone()),
+            Some((_, Some(sum))) if sum != name => report.damaged_packs.push(name.clone()),
+            Some((_, None)) if full => {
                 if sha256_hex(&repo.dest.get(Dir::Packs, name, None)?) != *name {
                     report.damaged_packs.push(name.clone());
                 }
@@ -110,10 +159,27 @@ pub fn check<D: Destination + 'static>(
             Some(_) => {}
         }
     }
-    let live = match reachable(repo, &repo.list_snapshots()?) {
+    let (snapshots, damaged) = repo.read_snapshots()?;
+    report.damaged_snapshots = damaged;
+    report.damaged_index = repo.damaged_index().iter().cloned().collect();
+    report.damaged_index.sort();
+    let live = match reachable(repo, &snapshots) {
         Ok(live) => live,
         Err(Error::MissingBlob(_) | Error::Authentication(_)) => {
             report.missing_blobs += 1;
+            // Say which pack it is, so that it can be repaired. The packs
+            // with folder lists are few and small.
+            for (name, blobs) in &packs {
+                if blobs.iter().any(|b| b.kind == BlobType::Tree)
+                    && !report.missing_packs.contains(name)
+                    && !report.damaged_packs.contains(name)
+                    && sha256_hex(&repo.dest.get(Dir::Packs, name, None)?) != *name
+                {
+                    report.damaged_packs.push(name.clone());
+                }
+            }
+            report.missing_packs.sort();
+            report.damaged_packs.sort();
             return Ok(report);
         }
         Err(e) => return Err(e),

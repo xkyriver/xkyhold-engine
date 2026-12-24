@@ -13,6 +13,7 @@ use xkyhold_core::destination::{Destination, Dir, StoredObject};
 use xkyhold_core::{Error, Result};
 
 const TEMP_PREFIX: &str = ".tmp-";
+const CONFIG: &str = xkyhold_core::repo::CONFIG;
 pub const TRASH: &str = "trash";
 pub const TRASH_DAYS: u64 = 30;
 
@@ -50,6 +51,13 @@ impl LocalFolder {
         &self.root
     }
 
+    /// Fails when the repository is not there: a disk that was unplugged
+    /// while the app had it open. Without this, a backup would make the
+    /// folder again on the wrong disk and call itself done.
+    fn present(&self) -> Result<()> {
+        if self.root.join(CONFIG).try_exists()? { Ok(()) } else { Err(Error::NotFound(format!("/{CONFIG}"))) }
+    }
+
     fn dir(&self, dir: Dir) -> PathBuf {
         match dir {
             Dir::Root => self.root.clone(),
@@ -77,6 +85,9 @@ impl LocalFolder {
 impl Destination for LocalFolder {
     fn put(&self, dir: Dir, name: &str, data: &[u8]) -> Result<()> {
         check_name(name)?;
+        if dir != Dir::Root {
+            self.present()?;
+        }
         let folder = self.dir(dir);
         fs::create_dir_all(&folder)?;
         let temp = folder.join(format!("{TEMP_PREFIX}{}", random_id()));
@@ -117,7 +128,10 @@ impl Destination for LocalFolder {
 
     fn list(&self, dir: Dir, _fresh: bool) -> Result<Vec<StoredObject>> {
         let entries = match fs::read_dir(self.dir(dir)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.present()?;
+                return Ok(Vec::new());
+            }
             other => other?,
         };
         let mut out = Vec::new();
@@ -135,6 +149,7 @@ impl Destination for LocalFolder {
 
     fn trash(&self, dir: Dir, name: &str) -> Result<()> {
         check_name(name)?;
+        self.present()?;
         let source = self.dir(dir).join(name);
         let bin = self.root.join(TRASH).join(if dir == Dir::Root { "root" } else { dir.as_str() });
         fs::create_dir_all(&bin)?;
@@ -163,9 +178,9 @@ mod tests {
     fn objects_round_trip_and_trash_keeps_them() {
         let tmp = tempfile::tempdir().unwrap();
         let dest = LocalFolder::new(tmp.path().join("XkyHold/test"));
+        dest.put(Dir::Root, "config", b"{}").unwrap();
         assert!(dest.list(Dir::Packs, true).unwrap().is_empty());
         dest.put(Dir::Packs, "abc123", b"0123456789").unwrap();
-        dest.put(Dir::Root, "config", b"{}").unwrap();
         assert_eq!(dest.get(Dir::Packs, "abc123", Some((2, 3))).unwrap(), b"234");
         assert_eq!(dest.get(Dir::Root, "config", None).unwrap(), b"{}");
         assert_eq!(dest.list(Dir::Packs, true).unwrap()[0].size, 10);
@@ -174,6 +189,39 @@ mod tests {
         assert!(tmp.path().join("XkyHold/test/trash/packs/abc123").exists());
         assert_eq!(dest.empty_old_trash().unwrap(), 0, "kept for 30 days");
         assert_eq!(dest.get(Dir::Packs, "abc123", None).unwrap_err().kind(), "not-found");
+    }
+
+    #[test]
+    fn an_unplugged_disk_is_not_written_over() {
+        use xkyhold_core::crypto::Argon2Params;
+        use xkyhold_core::pack::BlobType;
+        use xkyhold_core::repo::{Options, Repository};
+        let tmp = tempfile::tempdir().unwrap();
+        let (disk, away) = (tmp.path().join("disk"), tmp.path().join("away"));
+        let fast = Argon2Params { memory_kib: 1024, iterations: 1, parallelism: 1 };
+        let dest = LocalFolder::new(disk.join("backup"));
+        let (mut repo, _) = Repository::create(dest, "pw", fast, "t".into(), Options::default()).unwrap();
+        repo.save_blob(BlobType::Data, b"first").unwrap();
+        repo.flush().unwrap();
+        repo.confirm().unwrap();
+        // Gone with its folder, and then with the empty mount point left.
+        fs::rename(&disk, &away).unwrap();
+        for _ in 0..2 {
+            assert_eq!(repo.confirm().unwrap_err().kind(), "not-found");
+            assert!(repo.load_index().is_err());
+            assert!(xkyhold_core::check::check(&repo, false, None, &mut |_| {}).is_err());
+            assert!(xkyhold_core::prune::prune(&mut repo, 0.5).is_err());
+            let saved = repo.save_blob(BlobType::Data, b"second").and_then(|_| repo.flush());
+            assert!(saved.is_err());
+            repo.abandon();
+            assert!(!disk.join("backup/packs").exists());
+            fs::create_dir_all(disk.join("backup")).unwrap();
+        }
+        fs::remove_dir_all(&disk).unwrap();
+        fs::rename(&away, &disk).unwrap();
+        repo.confirm().unwrap();
+        repo.save_blob(BlobType::Data, b"second").unwrap();
+        repo.flush().unwrap();
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::crypto::{
     random_id, unlock,
 };
 use crate::destination::{Destination, Dir};
-use crate::pack::{BlobEntry, BlobType, FinishedPack, PACK_TARGET_SIZE, PackWriter, read_blob};
+use crate::pack::{BlobEntry, BlobType, FinishedPack, PACK_TARGET_SIZE, PackWriter, read_blob, read_pack_header};
 use crate::snapshot::{Snapshot, V1_AAD_PREFIX, V2_AAD_PREFIX};
 use crate::tree::{Entry, decode_tree, encode_tree};
 use crate::{Error, Result};
@@ -124,6 +124,8 @@ pub struct Repository<D: Destination + 'static> {
     index: HashMap<String, Located>,
     /// The index files this instance has read or written.
     index_names: HashSet<String>,
+    /// Index files that did not open.
+    damaged_index: HashSet<String>,
     writers: HashMap<BlobType, PackWriter>,
     /// Blobs in a pack still being filled: not stored yet.
     pending: HashSet<String>,
@@ -177,6 +179,7 @@ impl<D: Destination + 'static> Repository<D> {
             options,
             index: HashMap::new(),
             index_names: HashSet::new(),
+            damaged_index: HashSet::new(),
             data_packs: HashSet::new(),
             tree_packs: Mutex::new(HashMap::new()),
             data_cache: Mutex::new(DataCache::default()),
@@ -192,6 +195,18 @@ impl<D: Destination + 'static> Repository<D> {
     pub fn read_config(dest: &D) -> Result<RepoConfig> {
         let bytes = dest.get(Dir::Root, CONFIG, None)?;
         serde_json::from_slice(&bytes).map_err(|_| Error::Format("this is not an XkyHold backup".into()))
+    }
+
+    /// Asks the destination whether this repository is still there: a disk
+    /// may have been unplugged, or a folder thrown away, since it was opened.
+    pub fn confirm(&self) -> Result<()> {
+        // Drive answers by name from its last listing: look again.
+        self.dest.list(Dir::Root, true)?;
+        if Self::read_config(&self.dest)?.repo_id == self.config.repo_id {
+            Ok(())
+        } else {
+            Err(Error::NotFound("another backup is in its place".into()))
+        }
     }
 
     /// Creates a format 2 repository in an empty destination.
@@ -220,14 +235,12 @@ impl<D: Destination + 'static> Repository<D> {
         let loaded = repo.load_index();
         if matches!(credential, Credential::MasterKey(_)) {
             // A stored master key is only checked by what it decrypts.
-            let wrong = |r: &Result<()>| matches!(r, Err(Error::Authentication(_)));
-            if wrong(&loaded) {
-                return Err(Error::WrongKey);
-            }
-            if let Some(first) = repo.dest.list(Dir::Snapshots, true)?.first()
-                && wrong(&repo.load_snapshot(&first.name).map(|_| ()))
-            {
-                return Err(Error::WrongKey);
+            // One damaged file is not a wrong key: nothing at all opens then.
+            if loaded.is_ok() && repo.damaged_index.len() == repo.index_names.len() {
+                let (snapshots, damaged) = repo.read_snapshots()?;
+                if snapshots.is_empty() && !(damaged.is_empty() && repo.index_names.is_empty()) {
+                    return Err(Error::WrongKey);
+                }
             }
         }
         loaded?;
@@ -275,11 +288,8 @@ impl<D: Destination + 'static> Repository<D> {
         let bytes = match cached {
             Some(bytes) => bytes,
             None => {
-                let bytes = self.dest.get(Dir::Packs, name, None)?;
-                if sha256_hex(&bytes) != name {
-                    return Err(Error::Authentication("pack does not match its name"));
-                }
-                if let Some(dir) = cache {
+                let (bytes, whole) = self.whole_pack(name)?;
+                if let Some(dir) = cache.filter(|_| whole) {
                     // Best effort: a cache that cannot be written only costs downloads.
                     let _ = std::fs::create_dir_all(&dir).and_then(|()| {
                         let temp = dir.join(format!(".tmp-{}", random_id()));
@@ -347,9 +357,20 @@ impl<D: Destination + 'static> Repository<D> {
     pub fn load_index_without(&mut self, gone: &HashSet<String>) -> Result<()> {
         let names: Vec<String> = self.dest.list(Dir::Index, true)?.into_iter().map(|o| o.name).collect();
         let mut index = HashMap::new();
+        let mut damaged = HashSet::new();
         for name in &names {
             let sealed = self.index_file(name)?;
-            let file: IndexFile = json(&inflate(&self.keys.open(&sealed, INDEX_AAD)?)?, "index")?;
+            let plain = match self.keys.open(&sealed, INDEX_AAD) {
+                Ok(plain) => plain,
+                // The other files still say where most of the data is, and
+                // repair rebuilds this one from the packs.
+                Err(Error::Authentication(_)) => {
+                    damaged.insert(name.clone());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let file: IndexFile = json(&inflate(&plain)?, "index")?;
             for pack in file.packs.into_iter().filter(|p| !gone.contains(&p.id)) {
                 for entry in pack.blobs {
                     index.insert(entry.id.clone(), Located { pack: pack.id.clone(), entry });
@@ -359,9 +380,37 @@ impl<D: Destination + 'static> Repository<D> {
         self.data_packs =
             index.values().filter(|l: &&Located| l.entry.kind == BlobType::Data).map(|l| l.pack.clone()).collect();
         self.index = index;
+        self.damaged_index = damaged;
         self.prune_cache(&names);
         self.prune_tree_cache();
         self.index_names = names.into_iter().collect();
+        Ok(())
+    }
+
+    /// Index files that could not be read: what they list is unknown.
+    pub fn damaged_index(&self) -> &HashSet<String> {
+        &self.damaged_index
+    }
+
+    /// Reads what each pack holds from the pack itself (FORMAT.md 10.5,
+    /// "rebuild index"), for the packs the index does not mention, and
+    /// writes one index with everything. Damaged packs stay out.
+    pub fn rebuild_index(&mut self) -> Result<()> {
+        let known: HashSet<String> = self.packs().into_keys().collect();
+        for pack in self.dest.list(Dir::Packs, true)?.into_iter().filter(|p| !known.contains(&p.name)) {
+            let bytes = self.dest.get(Dir::Packs, &pack.name, None)?;
+            if sha256_hex(&bytes) != pack.name {
+                continue;
+            }
+            for entry in read_pack_header(&self.keys, &bytes)? {
+                if entry.kind == BlobType::Data {
+                    self.data_packs.insert(pack.name.clone());
+                }
+                self.index.entry(entry.id.clone()).or_insert(Located { pack: pack.name.clone(), entry });
+            }
+        }
+        self.consolidate_index()?;
+        self.damaged_index.clear();
         Ok(())
     }
 
@@ -614,6 +663,19 @@ impl<D: Destination + 'static> Repository<D> {
         read_blob(&self.keys, &located.entry, &sealed)
     }
 
+    /// All of a pack, and whether it is undamaged. One that does not match
+    /// its name is read again, in case the fault was on the way; a damaged
+    /// one is still of use, since every blob in it proves itself.
+    fn whole_pack(&self, name: &str) -> Result<(Vec<u8>, bool)> {
+        let bytes = self.dest.get(Dir::Packs, name, None)?;
+        if sha256_hex(&bytes) == name {
+            return Ok((bytes, true));
+        }
+        let bytes = self.dest.get(Dir::Packs, name, None)?;
+        let whole = sha256_hex(&bytes) == name;
+        Ok((bytes, whole))
+    }
+
     /// The whole data pack, once enough of it has been asked for; `None`
     /// while reading pieces by range is still the better deal.
     fn data_pack(&self, name: &str) -> Result<Option<Arc<Vec<u8>>>> {
@@ -633,11 +695,7 @@ impl<D: Destination + 'static> Repository<D> {
         if let Some(pack) = self.data_cache.lock().unwrap().get(name) {
             return Ok(Some(pack));
         }
-        let bytes = self.dest.get(Dir::Packs, name, None)?;
-        if sha256_hex(&bytes) != name {
-            return Err(Error::Authentication("pack does not match its name"));
-        }
-        let pack = Arc::new(bytes);
+        let pack = Arc::new(self.whole_pack(name)?.0);
         let mut cache = self.data_cache.lock().unwrap();
         cache.packs.push_back((name.to_owned(), pack.clone()));
         while cache.packs.len() > DATA_PACKS_KEPT {
@@ -696,19 +754,26 @@ impl<D: Destination + 'static> Repository<D> {
         self.dest.trash(Dir::Snapshots, id)
     }
 
-    /// All snapshots, oldest first.
+    /// All snapshots that can be read, oldest first.
     pub fn list_snapshots(&self) -> Result<Vec<Snapshot>> {
-        let mut snapshots = self
-            .dest
-            .list(Dir::Snapshots, true)?
-            .iter()
-            .map(|o| o.name.clone())
-            .collect::<HashSet<_>>()
-            .iter()
-            .map(|id| self.load_snapshot(id))
-            .collect::<Result<Vec<_>>>()?;
+        Ok(self.read_snapshots()?.0)
+    }
+
+    /// All snapshots, oldest first, and the ids of the damaged ones: one of
+    /// them does not take the others with it.
+    pub fn read_snapshots(&self) -> Result<(Vec<Snapshot>, Vec<String>)> {
+        let ids: HashSet<String> = self.dest.list(Dir::Snapshots, true)?.into_iter().map(|o| o.name).collect();
+        let (mut snapshots, mut damaged) = (Vec::new(), Vec::new());
+        for id in ids {
+            match self.load_snapshot(&id) {
+                Ok(snapshot) => snapshots.push(snapshot),
+                Err(Error::Authentication(_)) => damaged.push(id),
+                Err(e) => return Err(e),
+            }
+        }
         snapshots.sort_by(|a, b| a.time.cmp(&b.time));
-        Ok(snapshots)
+        damaged.sort();
+        Ok((snapshots, damaged))
     }
 }
 

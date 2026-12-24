@@ -73,6 +73,30 @@ fn a_folder_that_emptied_is_told() {
 }
 
 #[test]
+fn loose_files_that_went_missing_are_told() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    fill(&h.join("Photos"), 300);
+    fill(&h.join("Notes"), 150);
+    fill(&h.join("Music/album"), 200);
+    fill(h, 120);
+    let mut repo = repo();
+    let a = save(&mut repo, h, "pc", "2026-12-01T10:00:00.000Z", &[]);
+    for f in std::fs::read_dir(h.join("Photos")).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    for i in 0..120 {
+        std::fs::remove_file(h.join(format!("f{i}"))).unwrap();
+    }
+    // Put in order, not lost.
+    std::fs::rename(h.join("Notes"), h.join("old")).unwrap();
+    std::fs::create_dir(h.join("Notes")).unwrap();
+    std::fs::rename(h.join("old"), h.join("Notes/2025")).unwrap();
+    let b = save(&mut repo, h, "pc", "2026-12-02T10:00:00.000Z", &[]);
+    assert_eq!(paths(&repo, &a, &b), [("Photos".to_owned(), 300), (String::new(), 120)]);
+}
+
+#[test]
 fn fewer_files_on_purpose_is_not_a_loss() {
     let home = tempfile::tempdir().unwrap();
     fill(&home.path().join("Downloads"), 400);

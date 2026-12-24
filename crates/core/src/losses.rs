@@ -24,7 +24,7 @@ const PLACES: usize = 5;
 /// A folder with fewer files than in the previous backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loss {
-    /// Relative to the home folder.
+    /// Relative to the home folder; empty for the home folder itself.
     pub path: String,
     pub files: u64,
 }
@@ -77,7 +77,14 @@ impl<D: Destination + 'static> Counter<'_, D> {
 
     /// The deepest folders (down to [`DEPTH`] names) that lost files.
     fn places(&mut self, old: &str, new: &str, path: &str, depth: usize, out: &mut Vec<Loss>) -> Result<()> {
+        // Files kept right in this folder, unless they only moved further in.
+        let gone = self.net(Some(old), Some(new))?;
         let (old, new) = (self.repo.load_tree(old)?, self.repo.load_tree(new)?);
+        let is_file = |e: &&Entry| matches!(e.kind, EntryKind::File { .. });
+        let loose = old.iter().filter(is_file).count() as i64 - new.iter().filter(is_file).count() as i64;
+        if loose.min(gone) > 0 {
+            out.push(Loss { path: path.to_owned(), files: loose.min(gone) as u64 });
+        }
         for (name, a, b) in pairs(&old, &new) {
             let path = if path.is_empty() { name } else { format!("{path}/{name}") };
             match (a, b) {
