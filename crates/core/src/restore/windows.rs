@@ -135,7 +135,8 @@ fn join(path: &str, name: &str) -> String {
     if path.is_empty() { name.to_owned() } else { format!("{path}/{name}") }
 }
 
-/// Writes one file under a temporary name and renames it into place.
+/// Writes one file under a temporary name and renames it into place. Returns
+/// how much of its attributes and dates the target refused (0 or 1).
 #[allow(clippy::too_many_arguments)]
 fn write_file<D: Destination + 'static>(
     repo: &Repository<D>,
@@ -146,7 +147,7 @@ fn write_file<D: Destination + 'static>(
     replace: bool,
     cancelled: &dyn Fn() -> Result<()>,
     sent: &dyn Fn(u64),
-) -> Result<()> {
+) -> Result<u64> {
     let temp = dir.join(format!(".xkyhold-{}.tmp", random_id()));
     let written = (|| {
         let mut file: File =
@@ -167,15 +168,20 @@ fn write_file<D: Destination + 'static>(
         file.sync_all()?;
         drop(file);
         let place = dir.join(name);
-        if replace
-            && let Ok(m) = std::fs::symlink_metadata(&place)
-            && m.file_attributes() & READONLY != 0
-        {
+        let there = std::fs::symlink_metadata(&place).map(|m| m.file_attributes()).ok();
+        let read_only = there.filter(|a| replace && a & READONLY != 0);
+        if let Some(attributes) = read_only {
             // A read-only file refuses to be replaced.
-            set_attributes(&place, m.file_attributes() & !READONLY)?;
+            set_attributes(&place, attributes & !READONLY)?;
         }
-        std::fs::rename(&temp, &place)?;
-        apply_meta(&place, &entry.meta)
+        if let Err(e) = std::fs::rename(&temp, &place) {
+            if let Some(attributes) = read_only {
+                let _ = set_attributes(&place, attributes);
+            }
+            return Err(e.into());
+        }
+        // The data is in place: what the disk does not take is only counted.
+        Ok(u64::from(apply_meta(&place, &entry.meta).is_err()))
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -217,8 +223,16 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
     }
 
     /// Decides the name to create. `None`: leave the existing item alone.
-    /// The bool says the folder already exists and is merged into.
-    fn place(&mut self, dir: &Path, name: &str, want_dir: bool) -> Result<Option<(String, bool)>> {
+    /// The bool says the folder already exists and is merged into. `taken`
+    /// holds, in lower case, the names this folder's items have in the backup
+    /// and the new ones given so far: no two items may end up under one name.
+    fn place(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        want_dir: bool,
+        taken: &mut HashSet<String>,
+    ) -> Result<Option<(String, bool)>> {
         let existing = match std::fs::symlink_metadata(dir.join(name)) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some((name.to_owned(), false))),
@@ -244,8 +258,14 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                 for n in 1.. {
                     let candidate = keep_both_name(name.as_bytes(), n, want_dir);
                     let candidate = String::from_utf8(candidate).expect("built from a str");
+                    if taken.contains(&candidate.to_lowercase()) {
+                        continue;
+                    }
                     match std::fs::symlink_metadata(dir.join(&candidate)) {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some((candidate, false))),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            taken.insert(candidate.to_lowercase());
+                            return Ok(Some((candidate, false)));
+                        }
                         Err(e) => return Err(e.into()),
                         Ok(_) => {}
                     }
@@ -256,10 +276,11 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
     }
 
     /// The names this folder's entries get on Windows: safe, and unique
-    /// without regard to case. Records every change in the report.
-    fn windows_names(&mut self, entries: &[Entry], path: &str) -> Vec<Option<String>> {
+    /// without regard to case. Records every change in the report. Also
+    /// returns them all in lower case, for [`Self::place`].
+    fn windows_names(&mut self, entries: &[Entry], path: &str) -> (Vec<Option<String>>, HashSet<String>) {
         let mut used: HashSet<String> = HashSet::new();
-        entries
+        let names = entries
             .iter()
             .map(|entry| {
                 if !valid_name(&entry.name) {
@@ -278,20 +299,30 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                 }
                 Some(name)
             })
-            .collect()
+            .collect();
+        (names, used)
     }
 
-    fn restore_files(&mut self, dir: &Path, files: Vec<(&Entry, &[String], String, String)>) -> Result<()> {
+    fn restore_files(
+        &mut self,
+        dir: &Path,
+        files: Vec<(&Entry, &[String], String, String)>,
+        taken: &mut HashSet<String>,
+    ) -> Result<()> {
         let mut jobs = Vec::new();
         for (entry, content, name, path) in files {
-            if let Some((placed, _)) = self.place(dir, &name, false)? {
-                let replace = placed == name;
-                jobs.push((placed, entry, content, path, replace));
+            match self.place(dir, &name, false, taken) {
+                Ok(Some((placed, _))) => {
+                    let replace = placed == name;
+                    jobs.push((placed, entry, content, path, replace));
+                }
+                Ok(None) => {}
+                Err(err) => self.report.fail(&path, err)?,
             }
         }
         enum Event {
             Bytes(u64),
-            Done(String, Result<()>),
+            Done(String, Result<u64>),
         }
         let (repo, user_cancel) = (self.repo, self.options.cancel);
         let next = AtomicUsize::new(0);
@@ -326,14 +357,17 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
             for event in rx {
                 match event {
                     Event::Bytes(n) => self.report.bytes += n,
-                    Event::Done(path, Ok(())) => {
+                    Event::Done(path, Ok(refused)) => {
                         self.report.files += 1;
+                        self.report.xattr_failures += refused;
                         self.report.current = path;
                     }
-                    Event::Done(_, Err(err)) => {
-                        stop.store(true, Ordering::SeqCst);
-                        if failure.is_none() || matches!(failure, Some(Error::Aborted)) {
-                            failure = Some(err);
+                    Event::Done(path, Err(err)) => {
+                        if let Err(err) = self.report.fail(&path, err) {
+                            stop.store(true, Ordering::SeqCst);
+                            if failure.is_none() || matches!(failure, Some(Error::Aborted)) {
+                                failure = Some(err);
+                            }
                         }
                     }
                 }
@@ -346,24 +380,33 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
         }
     }
 
-    fn restore_dir(&mut self, dir: &Path, entry: &Entry, name: &str, subtree: &str, path: &str) -> Result<()> {
-        let Some((placed, exists)) = self.place(dir, name, true)? else { return Ok(()) };
+    fn restore_dir(
+        &mut self,
+        dir: &Path,
+        entry: &Entry,
+        name: &str,
+        subtree: &str,
+        path: &str,
+        taken: &mut HashSet<String>,
+    ) -> Result<()> {
+        // First, so a folder that cannot be read leaves nothing behind.
+        let children = self.repo.load_tree(subtree)?;
+        let Some((placed, exists)) = self.place(dir, name, true, taken)? else { return Ok(()) };
         let folder = dir.join(&placed);
         if !exists {
             std::fs::create_dir(&folder)?;
         }
-        let children = self.repo.load_tree(subtree)?;
         self.restore_entries(&folder, &children, path)?;
         // Last, so writing the contents does not change the folder's time.
-        if !exists {
-            apply_meta(&folder, &entry.meta)?;
+        if !exists && apply_meta(&folder, &entry.meta).is_err() {
+            self.report.xattr_failures += 1;
         }
         self.report.folders += 1;
         Ok(())
     }
 
     fn restore_entries(&mut self, dir: &Path, entries: &[Entry], path: &str) -> Result<()> {
-        let names = self.windows_names(entries, path);
+        let (names, mut taken) = self.windows_names(entries, path);
         let files: Vec<(&Entry, &[String], String, String)> = entries
             .iter()
             .zip(&names)
@@ -374,7 +417,7 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                 _ => None,
             })
             .collect();
-        self.restore_files(dir, files)?;
+        self.restore_files(dir, files, &mut taken)?;
         for (entry, name) in entries.iter().zip(names) {
             self.check_cancel()?;
             let Some(name) = name else { continue };
@@ -385,7 +428,9 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                     if *mount {
                         self.report.mounts += 1;
                     }
-                    self.restore_dir(dir, entry, &name, subtree, &child)?;
+                    if let Err(err) = self.restore_dir(dir, entry, &name, subtree, &child, &mut taken) {
+                        self.report.fail(&child, err)?;
+                    }
                 }
                 EntryKind::Symlink { target, link } => self.links.push(PendingLink {
                     dir: dir.to_path_buf(),
@@ -407,7 +452,15 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
     fn restore_links(&mut self) -> Result<()> {
         for link in std::mem::take(&mut self.links) {
             self.check_cancel()?;
-            let Some((name, _)) = self.place(&link.dir, &link.name, false)? else { continue };
+            // Everything else is on the disk by now: there is nothing to add.
+            let name = match self.place(&link.dir, &link.name, false, &mut HashSet::new()) {
+                Ok(Some((name, _))) => name,
+                Ok(None) => continue,
+                Err(err) => {
+                    self.report.fail(&link.path, err)?;
+                    continue;
+                }
+            };
             let at = link.dir.join(&name);
             let created = created_target(link.link.as_deref(), &link.target);
             let points_to_dir = || {
@@ -435,7 +488,7 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                 Err(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
                     self.report.links_refused.push((link.path, link.target));
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => self.report.fail(&link.path, e.into())?,
             }
             (self.on_progress)(&self.report);
         }

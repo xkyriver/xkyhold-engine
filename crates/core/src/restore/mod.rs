@@ -54,11 +54,10 @@ pub struct RestoreReport {
     pub existing: u64,
     /// Items not restored: their data is missing or damaged in the backup,
     /// or the target refused them. The rest is restored all the same.
-    /// Not filled in on Windows yet, where the first one stops the restore.
     pub failed: u64,
     /// The first of them: (path below the target, reason).
     pub failures: Vec<(String, String)>,
-    /// Permissions and extended attributes the target could not take.
+    /// Permissions, attributes and dates the target could not take.
     pub xattr_failures: u64,
     /// Items restored under another name because Windows cannot create
     /// theirs (FORMAT-v2-windows.md 5): (name in the backup, name used),
@@ -71,10 +70,8 @@ pub struct RestoreReport {
 }
 
 /// How many failed items a report names.
-#[cfg(unix)]
 const FAILURES_NAMED: usize = 100;
 
-#[cfg(unix)]
 impl RestoreReport {
     /// Counts an item that could not be restored and goes on, unless what
     /// went wrong would stop every other item too.
@@ -93,8 +90,13 @@ impl RestoreReport {
     }
 }
 
-/// The longest name the usual file systems take, in bytes.
+/// The longest name the usual file systems take: bytes on Linux, UTF-16
+/// units on Windows.
 const NAME_MAX: usize = 255;
+
+fn length(name: &[u8]) -> usize {
+    if cfg!(windows) { String::from_utf8_lossy(name).encode_utf16().count() } else { name.len() }
+}
 
 /// "notes (restored).txt", "notes (restored 2).txt": the suffix goes before
 /// a file's extension so the copy still opens with the same app. Folders
@@ -105,9 +107,10 @@ pub(crate) fn keep_both_name(name: &[u8], n: u32, folder: bool) -> Vec<u8> {
     let dot = name.iter().rposition(|&b| b == b'.').filter(|&i| !folder && i > 0 && i + 1 < name.len());
     // An "extension" that fills the name is not one worth keeping whole.
     let (stem, extension) = name.split_at(dot.filter(|&i| name.len() - i < NAME_MAX / 2).unwrap_or(name.len()));
-    let mut keep = stem.len().min(NAME_MAX - suffix.len() - extension.len());
+    let room = NAME_MAX - suffix.len() - length(extension);
+    let mut keep = stem.len();
     // Never cut a UTF-8 character in two.
-    while keep < stem.len() && keep > 0 && stem[keep] & 0xC0 == 0x80 {
+    while keep > 0 && (length(&stem[..keep]) > room || stem.get(keep).is_some_and(|b| b & 0xC0 == 0x80)) {
         keep -= 1;
     }
     [&stem[..keep], suffix.as_bytes(), extension].concat()
@@ -136,8 +139,10 @@ mod tests {
         assert_eq!(keep_both_name(b"Makefile", 1, false), b"Makefile (restored)");
         assert_eq!(keep_both_name(b"odd.", 1, false), b"odd. (restored)");
         assert_eq!(keep_both_name(b"my.folder", 1, true), b"my.folder (restored)");
-        let long = keep_both_name(format!("{}.txt", "é".repeat(125)).as_bytes(), 1, false);
-        assert_eq!(String::from_utf8(long).unwrap(), format!("{} (restored).txt", "é".repeat(120)));
+        // 255 bytes at most on Linux, 255 UTF-16 units on Windows.
+        let (had, kept) = if cfg!(windows) { (250, 240) } else { (125, 120) };
+        let long = keep_both_name(format!("{}.txt", "é".repeat(had)).as_bytes(), 1, false);
+        assert_eq!(String::from_utf8(long).unwrap(), format!("{} (restored).txt", "é".repeat(kept)));
         assert_eq!(keep_both_name(&[b'n'; 255], 12, true).len(), 255);
     }
 }

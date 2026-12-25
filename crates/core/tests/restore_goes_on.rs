@@ -1,7 +1,7 @@
 //! A restore gives back everything it can, and names what it could not.
-#![cfg(unix)]
 
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -71,6 +71,7 @@ fn lost_data_costs_only_its_own_files() {
     assert_eq!(std::fs::read_dir(to.join("d")).unwrap().count(), 21, "no temporary files left");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_folder_that_refuses_writing_does_not_stop_the_rest() {
     let tmp = tempfile::tempdir().unwrap();
@@ -97,6 +98,7 @@ fn a_folder_that_refuses_writing_does_not_stop_the_rest() {
     ro(&to.join("a"), 0o755);
 }
 
+#[cfg(unix)]
 #[test]
 fn read_only_items_keep_their_attributes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -116,4 +118,38 @@ fn read_only_items_keep_their_attributes() {
     let mut value = [0u8; 8];
     assert_eq!(rustix::fs::getxattr(to.join("f"), "user.tag", &mut value[..]).unwrap(), 1);
     assert_eq!(std::fs::metadata(to.join("f")).unwrap().permissions().mode() & 0o777, 0o444);
+}
+
+/// A file another program holds cannot be replaced, and a read-only one that
+/// could not be replaced stays read-only.
+#[cfg(windows)]
+#[test]
+fn a_file_in_use_does_not_stop_the_rest() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, to) = (tmp.path().join("home"), tmp.path().join("to"));
+    std::fs::create_dir_all(home.join("sub")).unwrap();
+    std::fs::create_dir(&to).unwrap();
+    for name in ["a", "held", "held too", "z", "sub/in"] {
+        std::fs::write(home.join(name), "new").unwrap();
+    }
+    let dest = Arc::new(MemoryDestination::default());
+    Repository::create(dest.clone(), "pw", FAST, "t".into(), Options::default()).unwrap();
+    save(&dest, &home, 1);
+    for name in ["a", "held", "held too"] {
+        std::fs::write(to.join(name), "mine").unwrap();
+        let mut p = std::fs::metadata(to.join(name)).unwrap().permissions();
+        p.set_readonly(name != "held");
+        std::fs::set_permissions(to.join(name), p).unwrap();
+    }
+    // Shared for reading only, as an open document.
+    let hold = |name: &str| std::fs::OpenOptions::new().read(true).share_mode(1).open(to.join(name)).unwrap();
+    let held = [hold("held"), hold("held too")];
+    let report = back(&dest, &to, Conflict::Replace);
+    drop(held);
+    assert_eq!((report.files, report.folders, report.failed), (3, 1, 2), "{report:?}");
+    let read = |name: &str| std::fs::read_to_string(to.join(name)).unwrap();
+    assert_eq!([read("a"), read("held"), read("z"), read("sub/in")], ["new", "mine", "new", "new"]);
+    assert!(std::fs::metadata(to.join("held too")).unwrap().permissions().readonly());
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 5, "no temporary files left");
 }

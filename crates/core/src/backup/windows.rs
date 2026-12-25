@@ -173,7 +173,11 @@ impl<D: Destination + 'static> Walker<'_, '_, D> {
     }
 
     fn has_cachedir_tag(dir: &Path) -> bool {
-        let Ok(mut file) = open_content(&dir.join("CACHEDIR.TAG")) else { return false };
+        let tag = dir.join("CACHEDIR.TAG");
+        // Reading an online-only file would download it.
+        let local = std::fs::symlink_metadata(&tag)
+            .is_ok_and(|m| m.file_attributes() & (RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN) == 0);
+        let Some(mut file) = local.then(|| open_content(&tag).ok()).flatten() else { return false };
         let mut head = vec![0u8; CACHEDIR_SIGNATURE.len()];
         file.read_exact(&mut head).is_ok() && head == CACHEDIR_SIGNATURE
     }

@@ -7,6 +7,7 @@
 //! The owner is never changed, setuid and setgid are never restored, and a
 //! group is applied only when the restoring user belongs to it.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
@@ -152,7 +153,15 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
     }
 
     /// Decides the name to create. `None`: leave the existing item alone.
-    fn place(&mut self, dir: &OwnedFd, name: &[u8], want_dir: bool) -> Result<Option<(Vec<u8>, bool)>> {
+    /// `taken` holds the names this folder's items have in the backup and
+    /// the new ones given so far: no two items may end up under one name.
+    fn place(
+        &mut self,
+        dir: &OwnedFd,
+        name: &[u8],
+        want_dir: bool,
+        taken: &mut HashSet<Vec<u8>>,
+    ) -> Result<Option<(Vec<u8>, bool)>> {
         let existing = match statat(dir, cname(name).as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => FileType::from_raw_mode(st.st_mode),
             Err(rustix::io::Errno::NOENT) => return Ok(Some((name.to_vec(), false))),
@@ -176,8 +185,14 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
             Conflict::KeepBoth => {
                 for n in 1.. {
                     let candidate = keep_both_name(name, n, want_dir);
+                    if taken.contains(&candidate) {
+                        continue;
+                    }
                     match statat(dir, cname(&candidate).as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                        Err(rustix::io::Errno::NOENT) => return Ok(Some((candidate, false))),
+                        Err(rustix::io::Errno::NOENT) => {
+                            taken.insert(candidate.clone());
+                            return Ok(Some((candidate, false)));
+                        }
                         Err(e) => return Err(errno(e)),
                         Ok(_) => {}
                     }
@@ -194,10 +209,15 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
 
     /// Restores the files of one folder, several at a time. Names are
     /// decided first, in order, so "keep both" never picks one name twice.
-    fn restore_files(&mut self, dir: &OwnedFd, files: &[(&Entry, &[String], String)]) -> Result<()> {
+    fn restore_files(
+        &mut self,
+        dir: &OwnedFd,
+        files: &[(&Entry, &[String], String)],
+        taken: &mut HashSet<Vec<u8>>,
+    ) -> Result<()> {
         let mut jobs = Vec::new();
         for (entry, content, path) in files {
-            match self.place(dir, &entry.name, false) {
+            match self.place(dir, &entry.name, false, taken) {
                 Ok(Some((name, _))) => jobs.push((name, *entry, *content, path.as_str())),
                 Ok(None) => {}
                 Err(err) => self.report.fail(path, err)?,
@@ -263,8 +283,14 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
         }
     }
 
-    fn restore_symlink(&mut self, dir: &OwnedFd, entry: &Entry, target: &[u8]) -> Result<()> {
-        let Some((name, _)) = self.place(dir, &entry.name, false)? else { return Ok(()) };
+    fn restore_symlink(
+        &mut self,
+        dir: &OwnedFd,
+        entry: &Entry,
+        target: &[u8],
+        taken: &mut HashSet<Vec<u8>>,
+    ) -> Result<()> {
+        let Some((name, _)) = self.place(dir, &entry.name, false, taken)? else { return Ok(()) };
         let temp = format!(".xkyhold-{}.tmp", random_id()).into_bytes();
         symlinkat(cname(target).as_c_str(), dir, cname(&temp).as_c_str()).map_err(errno)?;
         let done = (|| {
@@ -285,10 +311,17 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
         Ok(())
     }
 
-    fn restore_dir(&mut self, dir: &OwnedFd, entry: &Entry, subtree: &str, path: &str) -> Result<()> {
+    fn restore_dir(
+        &mut self,
+        dir: &OwnedFd,
+        entry: &Entry,
+        subtree: &str,
+        path: &str,
+        taken: &mut HashSet<Vec<u8>>,
+    ) -> Result<()> {
         // First, so a folder that cannot be read removes nothing.
         let children = self.repo.load_tree(subtree)?;
-        let Some((name, exists)) = self.place(dir, &entry.name, true)? else { return Ok(()) };
+        let Some((name, exists)) = self.place(dir, &entry.name, true, taken)? else { return Ok(()) };
         if !exists {
             if self.options.conflict == Conflict::Replace && name == entry.name {
                 // A file or link is in the way: Replace removes it.
@@ -317,7 +350,8 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                 _ => None,
             })
             .collect();
-        self.restore_files(dir, &files)?;
+        let mut taken = entries.iter().map(|e| e.name.clone()).collect();
+        self.restore_files(dir, &files, &mut taken)?;
         for entry in entries {
             self.check_cancel()?;
             if !valid_name(&entry.name) {
@@ -331,9 +365,9 @@ impl<D: Destination + 'static> Restorer<'_, '_, D> {
                     if *mount {
                         self.report.mounts += 1;
                     }
-                    self.restore_dir(dir, entry, subtree, &child)
+                    self.restore_dir(dir, entry, subtree, &child, &mut taken)
                 }
-                EntryKind::Symlink { target, .. } => self.restore_symlink(dir, entry, target),
+                EntryKind::Symlink { target, .. } => self.restore_symlink(dir, entry, target, &mut taken),
                 EntryKind::Unknown(_) => {
                     self.report.unknown += 1;
                     Ok(())

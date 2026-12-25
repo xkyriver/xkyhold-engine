@@ -1,5 +1,4 @@
 //! Data lost at the destination comes back with the next backup.
-#![cfg(unix)]
 
 use std::collections::HashSet;
 use std::path::Path;
