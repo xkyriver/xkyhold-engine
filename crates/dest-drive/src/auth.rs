@@ -113,11 +113,46 @@ pub fn sign_in(http: &dyn Http, client: &Client, show: &mut dyn FnMut(&str)) -> 
     sign_in_until(http, client, show, &AtomicBool::new(false))
 }
 
+/// Which Google account a sign-in is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Account<'a> {
+    /// Google may go on with the one already signed in in the browser.
+    Any,
+    /// Google always lists the accounts, to pick one.
+    Choose,
+    /// This address again: Google suggests it, but the person may still pick
+    /// another, so callers compare what they got.
+    Expect(&'a str),
+}
+
+impl Account<'_> {
+    /// The end of the sign-in address. `consent` is always there: without it
+    /// Google gives no refresh token the second time.
+    fn query(self) -> String {
+        match self {
+            Self::Any => "&prompt=consent".into(),
+            Self::Choose => "&prompt=select_account%20consent".into(),
+            Self::Expect(email) => format!("&prompt=consent&login_hint={}", enc(email)),
+        }
+    }
+}
+
 /// [`sign_in`] that gives up with [`Error::Aborted`] once `cancel` is set
 /// (the window's Cancel: the browser may never come back).
 pub fn sign_in_until(
     http: &dyn Http,
     client: &Client,
+    show: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
+) -> Result<SignedIn> {
+    sign_in_as(http, client, Account::Any, show, cancel)
+}
+
+/// [`sign_in_until`], saying which account it is for.
+pub fn sign_in_as(
+    http: &dyn Http,
+    client: &Client,
+    account: Account<'_>,
     show: &mut dyn FnMut(&str),
     cancel: &AtomicBool,
 ) -> Result<SignedIn> {
@@ -128,10 +163,11 @@ pub fn sign_in_until(
     let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let url = format!(
         "{AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={challenge}\
-         &code_challenge_method=S256&state={state}&access_type=offline&prompt=consent",
+         &code_challenge_method=S256&state={state}&access_type=offline{}",
         enc(&client.id),
         enc(&redirect),
         enc(SCOPE),
+        account.query(),
     );
     show(&url);
     listener.set_nonblocking(true)?;
@@ -250,6 +286,24 @@ mod tests {
         assert_eq!(param("a=1&code=4%2F0Ab%2Bc&state=x", "code").as_deref(), Some("4/0Ab+c"));
         assert_eq!(param("a=1", "code"), None);
         assert_eq!(enc("a b/c"), "a%20b%2Fc");
+    }
+
+    /// What Google is asked: to list the accounts, or to go on with one.
+    #[test]
+    fn the_address_says_which_account() {
+        let client = Client { id: "id".into(), secret: "secret".into() };
+        let address = |account| {
+            let mut url = String::new();
+            // Cancelled from the start: only the address is made.
+            let cancel = AtomicBool::new(true);
+            let done = sign_in_as(&crate::http::Ureq::default(), &client, account, &mut |u| url = u.into(), &cancel);
+            assert!(matches!(done, Err(Error::Aborted)));
+            let query = url.split_once('?').unwrap().1.to_owned();
+            (param(&query, "prompt").unwrap(), param(&query, "login_hint"))
+        };
+        assert_eq!(address(Account::Any), ("consent".into(), None));
+        assert_eq!(address(Account::Choose), ("select_account consent".into(), None));
+        assert_eq!(address(Account::Expect("a+b@example.com")), ("consent".into(), Some("a+b@example.com".into())));
     }
 
     /// The window's Cancel: a browser that never comes back does not keep
