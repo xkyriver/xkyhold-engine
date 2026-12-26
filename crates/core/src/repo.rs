@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -50,6 +51,36 @@ fn json<T: serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T> {
 
 fn short(id: &str) -> String {
     id.chars().take(12).collect()
+}
+
+/// How many small files are read at once: most of the time goes in waiting
+/// for the destination, or in opening them.
+const READERS: usize = 8;
+
+/// `work` for every item on a few threads, with the results in the order of
+/// the items. The first error stops the rest.
+fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let one = || {
+        let mut done = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(i) else { break };
+            done.push((i, work(item).inspect_err(|_| stop.store(true, Ordering::Relaxed))?));
+        }
+        Ok(done)
+    };
+    let parts: Vec<Result<Vec<(usize, R)>>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..READERS.min(items.len())).map(|_| scope.spawn(one)).collect();
+        threads.into_iter().map(|t| t.join().unwrap_or(Err(Error::Bug("a reading thread panicked")))).collect()
+    });
+    let mut all = Vec::with_capacity(items.len());
+    for part in parts {
+        all.extend(part?);
+    }
+    all.sort_by_key(|(i, _)| *i);
+    Ok(all.into_iter().map(|(_, r)| r).collect())
 }
 
 pub struct Options {
@@ -230,6 +261,11 @@ impl<D: Destination + 'static> Repository<D> {
     /// Opens an existing repository and loads its index.
     pub fn open(dest: D, credential: &Credential, options: Options) -> Result<Self> {
         let config = Self::read_config(&dest)?;
+        Self::open_known(dest, config, credential, options)
+    }
+
+    /// [`Self::open`] with the config just read, to not ask for it twice.
+    pub fn open_known(dest: D, config: RepoConfig, credential: &Credential, options: Options) -> Result<Self> {
         let keys = unlock(&config, credential)?;
         let mut repo = Self::new(dest, keys, config, options);
         let loaded = repo.load_index();
@@ -358,19 +394,21 @@ impl<D: Destination + 'static> Repository<D> {
         let names: Vec<String> = self.dest.list(Dir::Index, true)?.into_iter().map(|o| o.name).collect();
         let mut index = HashMap::new();
         let mut damaged = HashSet::new();
-        for name in &names {
+        let files = in_parallel(&names, |name| {
             let sealed = self.index_file(name)?;
-            let plain = match self.keys.open(&sealed, INDEX_AAD) {
-                Ok(plain) => plain,
+            match self.keys.open(&sealed, INDEX_AAD) {
+                Ok(plain) => json::<IndexFile>(&inflate(&plain)?, "index").map(Some),
                 // The other files still say where most of the data is, and
                 // repair rebuilds this one from the packs.
-                Err(Error::Authentication(_)) => {
-                    damaged.insert(name.clone());
-                    continue;
-                }
-                Err(e) => return Err(e),
+                Err(Error::Authentication(_)) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })?;
+        for (name, file) in names.iter().zip(files) {
+            let Some(file) = file else {
+                damaged.insert(name.clone());
+                continue;
             };
-            let file: IndexFile = json(&inflate(&plain)?, "index")?;
             for pack in file.packs.into_iter().filter(|p| !gone.contains(&p.id)) {
                 for entry in pack.blobs {
                     index.insert(entry.id.clone(), Located { pack: pack.id.clone(), entry });
@@ -736,10 +774,13 @@ impl<D: Destination + 'static> Repository<D> {
     /// Opens a snapshot with the v2 AAD first, then the v1 AAD
     /// (FORMAT-v2.md 3.2).
     pub fn load_snapshot(&self, id: &str) -> Result<Snapshot> {
-        let sealed = self.dest.get(Dir::Snapshots, id, None)?;
-        let (version, plain) = match self.keys.open(&sealed, &format!("{V2_AAD_PREFIX}{id}")) {
+        self.open_snapshot(id, &self.dest.get(Dir::Snapshots, id, None)?)
+    }
+
+    fn open_snapshot(&self, id: &str, sealed: &[u8]) -> Result<Snapshot> {
+        let (version, plain) = match self.keys.open(sealed, &format!("{V2_AAD_PREFIX}{id}")) {
             Ok(plain) => (2, plain),
-            Err(_) => (1, self.keys.open(&sealed, &format!("{V1_AAD_PREFIX}{id}"))?),
+            Err(_) => (1, self.keys.open(sealed, &format!("{V1_AAD_PREFIX}{id}"))?),
         };
         let snapshot: Snapshot = json(&inflate(&plain)?, "snapshot")?;
         if snapshot.version() != version || snapshot.id != id {
@@ -762,13 +803,67 @@ impl<D: Destination + 'static> Repository<D> {
     /// All snapshots, oldest first, and the ids of the damaged ones: one of
     /// them does not take the others with it.
     pub fn read_snapshots(&self) -> Result<(Vec<Snapshot>, Vec<String>)> {
+        let ids = self.snapshot_ids()?;
+        self.sorted(&ids, |id| self.load_snapshot(id))
+    }
+
+    /// [`Self::list_snapshots`] to show to a person: the ones read before
+    /// come from the local cache, still sealed. What depends on the copy at
+    /// the destination being whole (checks, removing old backups) must not
+    /// use this.
+    pub fn known_snapshots(&self) -> Result<Vec<Snapshot>> {
+        let ids = self.snapshot_ids()?;
+        let (snapshots, _) = self.sorted(&ids, |id| self.known_snapshot(id))?;
+        for item in self.snapshot_cache_dir().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+            if !ids.iter().any(|id| *id == item.file_name().to_string_lossy()) {
+                let _ = std::fs::remove_file(item.path());
+            }
+        }
+        Ok(snapshots)
+    }
+
+    /// One snapshot to show or restore, from the local cache when it is there.
+    pub fn known_snapshot(&self, id: &str) -> Result<Snapshot> {
+        let Some(dir) = self.snapshot_cache_dir() else { return self.load_snapshot(id) };
+        let path = dir.join(id);
+        if let Some(known) = std::fs::read(&path).ok().and_then(|sealed| self.open_snapshot(id, &sealed).ok()) {
+            return Ok(known);
+        }
+        let sealed = self.dest.get(Dir::Snapshots, id, None)?;
+        let snapshot = self.open_snapshot(id, &sealed)?;
+        // Best effort: a cache that cannot be written only costs downloads.
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| {
+            let temp = dir.join(format!(".tmp-{}", random_id()));
+            std::fs::write(&temp, &sealed)?;
+            std::fs::rename(&temp, &path)
+        });
+        Ok(snapshot)
+    }
+
+    fn snapshot_cache_dir(&self) -> Option<PathBuf> {
+        self.options.cache.as_ref().map(|c| c.join(&self.config.repo_id).join("snapshots"))
+    }
+
+    /// Their names, once each: Drive allows two files with one name.
+    fn snapshot_ids(&self) -> Result<Vec<String>> {
         let ids: HashSet<String> = self.dest.list(Dir::Snapshots, true)?.into_iter().map(|o| o.name).collect();
+        Ok(ids.into_iter().collect())
+    }
+
+    fn sorted(
+        &self,
+        ids: &[String],
+        read: impl Fn(&str) -> Result<Snapshot> + Sync,
+    ) -> Result<(Vec<Snapshot>, Vec<String>)> {
         let (mut snapshots, mut damaged) = (Vec::new(), Vec::new());
-        for id in ids {
-            match self.load_snapshot(&id) {
+        let all = in_parallel(ids, |id| match read(id) {
+            Err(Error::Authentication(_)) => Ok(Err(id.clone())),
+            other => other.map(Ok),
+        })?;
+        for one in all {
+            match one {
                 Ok(snapshot) => snapshots.push(snapshot),
-                Err(Error::Authentication(_)) => damaged.push(id),
-                Err(e) => return Err(e),
+                Err(id) => damaged.push(id),
             }
         }
         snapshots.sort_by(|a, b| a.time.cmp(&b.time));

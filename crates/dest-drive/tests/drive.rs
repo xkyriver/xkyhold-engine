@@ -295,3 +295,22 @@ fn a_file_it_wrote_can_lag_or_be_gone() {
     dest.put(Dir::Packs, "trashed", b"trashed").unwrap();
     assert_eq!(names(), ["late", "trashed"]);
 }
+
+/// The packs are listed ahead, while the backup is still opening: who needs
+/// them meanwhile waits for that answer instead of asking again.
+#[test]
+fn a_folder_is_listed_once_for_everyone() {
+    let fake = Arc::new(FakeDrive::default());
+    let first = folder(&fake, "XkyHold-lx test");
+    first.put(Dir::Packs, "a", b"pack").unwrap();
+    let dest = folder(&fake, "XkyHold-lx test");
+    dest.list(Dir::Index, false).unwrap();
+    let before = fake.0.lock().unwrap().requests;
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| assert_eq!(dest.list(Dir::Packs, false).unwrap().len(), 1));
+        }
+        scope.spawn(|| dest.put(Dir::Packs, "a", b"pack").unwrap());
+    });
+    assert_eq!(fake.0.lock().unwrap().requests, before + 1);
+}

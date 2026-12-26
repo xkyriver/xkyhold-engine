@@ -29,7 +29,6 @@ pub fn connect(tokens: Arc<dyn Tokens>) -> Drive {
 pub const APP_FOLDER: &str = "XkyHold";
 /// Above this size an upload is resumable; below, a single request.
 const SMALL_UPLOAD: usize = 4 * 1024 * 1024;
-const SUBFOLDERS: [Dir; 4] = [Dir::Packs, Dir::Index, Dir::Snapshots, Dir::Locks];
 
 #[derive(Default)]
 struct State {
@@ -56,6 +55,9 @@ pub struct DriveFolder {
     /// Held while a sub-folder is looked up or created, so that upload
     /// threads starting together never create two `packs` folders.
     creating: Mutex<()>,
+    /// Held per folder while it is listed for the first time: `packs` can
+    /// take seconds, and is listed ahead of being needed.
+    looking: Mutex<HashMap<Dir, Arc<Mutex<()>>>>,
 }
 
 impl DriveFolder {
@@ -96,7 +98,7 @@ impl DriveFolder {
     fn with_folder(drive: Drive, repo_folder: String) -> Self {
         let mut state = State::default();
         state.folders.insert(Dir::Root, vec![repo_folder.clone()]);
-        Self { drive, repo_folder, state: Mutex::new(state), creating: Mutex::new(()) }
+        Self { drive, repo_folder, state: Mutex::new(state), creating: Mutex::new(()), looking: Mutex::default() }
     }
 
     pub fn drive(&self) -> &Drive {
@@ -146,6 +148,11 @@ impl DriveFolder {
         if !fresh && let Some(l) = self.state.lock().unwrap().listings.get(&dir) {
             return Ok(l.clone());
         }
+        let one = self.looking.lock().unwrap().entry(dir).or_default().clone();
+        let _first = if fresh { None } else { Some(one.lock().unwrap()) };
+        if !fresh && let Some(l) = self.state.lock().unwrap().listings.get(&dir) {
+            return Ok(l.clone());
+        }
         let (folders, created) = self.folders(dir)?;
         // A folder this session just created is known to be empty.
         let mut files = Vec::new();
@@ -187,15 +194,6 @@ impl DriveFolder {
         }
         state.listings.insert(dir, map.clone());
         Ok(map)
-    }
-
-    /// Resolves every folder and listing up front, so the first backup or
-    /// restore does not pay for them one request at a time.
-    pub fn warm(&self) -> Result<()> {
-        for dir in SUBFOLDERS.into_iter().filter(|d| *d != Dir::Locks) {
-            self.listing(dir, false)?;
-        }
-        Ok(())
     }
 
     fn remember(&self, dir: Dir, name: &str, file: DriveFile) {
